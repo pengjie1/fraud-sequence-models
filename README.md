@@ -15,6 +15,7 @@ evaluation protocol, and compares them honestly.
 | Stage | Model | Status |
 |---|---|---|
 | 1 | Logistic regression + gradient boosting (tabular baseline) | ✅ `baseline.py` |
+| 1b | Evaluation deep-dive: calibration + alert-cost tradeoff | ✅ `evaluation.py` |
 | 2 | MLP on engineered features | planned |
 | 3 | LSTM over per-account transaction sequences | planned |
 | 4 | Small Transformer (attention over transaction history) | planned |
@@ -51,6 +52,57 @@ No real customer data. Two options, both public/synthetic:
 pip install numpy scikit-learn
 python baseline.py
 ```
+
+## Stage 1b: calibration and alert economics (`evaluation.py`)
+
+Ranking quality and probability quality are different properties, and the
+alert threshold is an economics decision, not a modeling default. This stage
+uses a three-way time split — train on the first 55% of the timeline, fit
+isotonic calibration on the next 15%, evaluate on the last 30% — so
+calibration never sees test data.
+
+Two findings worth noting before the tables. First, training only through
+55% (vs 70% in `baseline.py`) excludes nearly all of the drifted
+small-amount fraud pattern, and GBDT PR-AUC falls from 0.89 to 0.60: the
+evaluation protocol itself exposes drift sensitivity. Second, class-weighted
+training badly distorts probabilities in both directions — the raw GBDT
+assigns ~0.83% to 203k transactions whose observed fraud rate is 0.03%,
+while under-predicting the mid-range bins by an order of magnitude.
+
+Calibration on the test window (fixed probability bins; ECE = expected
+calibration error):
+
+| Model | Mean predicted | Observed rate | ECE | Brier |
+|---|---:|---:|---:|---:|
+| GBDT raw | 0.0096 | 0.0027 | 0.0092 | 0.00183 |
+| GBDT isotonic-calibrated | 0.0026 | 0.0027 | 0.0004 | 0.00140 |
+| Logistic regression (class-weighted) | 0.0101 | 0.0027 | 0.0074 | 0.00581 |
+
+Isotonic calibration fixes the level almost exactly; the one visible miss is
+the top bin (predicted 0.85, observed 0.77), because the calibration window
+is easier than the drifted test window. Logistic regression is the most
+overconfident model here despite its reputation for calibrated outputs —
+class weighting breaks that property.
+
+Alert economics, assuming $15 review cost per alert and $300 prevented loss
+per caught fraud (account-level value; the flagged transaction amount is
+the wrong measure when late-stage fraud is $1–$15 probing):
+
+| Alerts k | Precision@k | Recall@k | Net $ |
+|---:|---:|---:|---:|
+| 100 | 0.740 | 0.132 | $20,700 |
+| 500 | 0.662 | 0.592 | $91,800 |
+| 1,000 | 0.477 | 0.853 | $128,100 |
+| 1,500 | 0.339 | 0.911 | $130,200 |
+| 3,000 | 0.170 | 0.911 | $107,700 |
+
+The net-optimal volume is k = 1,282 alerts (precision 0.40, recall 0.91).
+Recall caps at 0.911 at any volume: the remaining fraud sits in the score
+floor, tied with ~200k legit transactions and unrankable by this model —
+a feature/representation limit, which is what the sequence stages attack.
+The optimum is also insensitive to the value assumption above $300/catch
+(k stays 1,282 at $600), because past that point there is simply no more
+rankable fraud to buy.
 
 ## Background
 
